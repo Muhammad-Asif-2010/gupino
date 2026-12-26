@@ -13,23 +13,22 @@ const io = new Server(server, { cors: { origin: "*" } });
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "www")));
-// Public_html se bahar private_config folder ka path
 const PRIVATE_DIR = path.join(__dirname, "private_data");
 const UPLOADS_DIR = path.join(PRIVATE_DIR, "uploads");
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-// Private uploads folder ko app mein stream karne ke liye allow karein
 app.use("/uploads", express.static(UPLOADS_DIR));
 
-// Specific Naming Format: gupino_YYYYMMDD_TIMESTAMP_RANDOM.ext
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || ".bin";
-    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const randomPart = Math.random().toString(36).substring(2, 7);
-    cb(null, `gupino_${datePart}_${Date.now()}_${randomPart}${ext}`);
-  }
+const DB_FILE = path.join(PRIVATE_DIR, "gupino-data.json");
+let db = { users: {}, chats: {}, posts: [], calls: [] };
+if (fs.existsSync(DB_FILE)) {
+  const loaded = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  db = { users: {}, chats: {}, posts: [], calls: [], ...loaded };
+}
+function saveDB() {
+  if (!fs.existsSync(PRIVATE_DIR)) fs.mkdirSync(PRIVATE_DIR, { recursive: true });
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
 });
 const upload = multer({ storage });
 
