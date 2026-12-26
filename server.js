@@ -118,16 +118,46 @@ app.post("/api/add-friend", (req, res) => {
   res.json({ success: true, friends: me.friends });
 });
 
-// 5. FILE UPLOAD API
-app.post("/api/upload", upload.single("file"), (req, res) => {
+// 5. GOOGLE DRIVE 15GB CLOUD FILE UPLOAD API
+const GOOGLE_DRIVE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx3TjRWNXQJxMCjGwUtasxHCn3GUMi75GODkvjDksuvPeBJoRzOJ6h7VajA5Ed4ioHH_w/exec";
+const uploadMem = multer({ storage: multer.memoryStorage() });
+
+app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded." });
-  res.json({
-    success: true,
-    fileUrl: `/uploads/${req.file.filename}`,
-    fileName: req.file.originalname,
-    fileType: req.file.mimetype
-  });
+
+  try {
+    const ext = path.extname(req.file.originalname).toLowerCase() || ".bin";
+    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const randomPart = Math.random().toString(36).substring(2, 7);
+    const cleanName = `gupino_${datePart}_${Date.now()}_${randomPart}${ext}`;
+    const base64Data = req.file.buffer.toString("base64");
+
+    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fileName: cleanName,
+        mimeType: req.file.mimetype,
+        base64: base64Data
+      })
+    });
+
+    const driveData = await driveRes.json();
+    if (driveData.success) {
+      return res.json({
+        success: true,
+        fileUrl: driveData.fileUrl,
+        fileName: req.file.originalname,
+        fileType: req.file.mimetype
+      });
+    } else {
+      return res.status(500).json({ error: driveData.error });
+    }
+  } catch (err) {
+    return res.status(500).json({ error: "Google Drive upload failed." });
+  }
 });
+
 
 // 6. USER-SPECIFIC CLEAR CHAT & START CHAT API
 app.post("/api/clear-chat", (req, res) => {
