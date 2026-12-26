@@ -49,7 +49,6 @@ app.post("/api/send-otp", (req, res) => {
   pendingOtps[phone] = otp;
   console.log(`\n[GUPINO OTP] Code for ${phone}: ${otp}\n`);
   res.json({ success: true, testOtp: otp });
-});
 
 // 2. VERIFY OTP & LOGIN API
 app.post("/api/verify-otp", (req, res) => {
