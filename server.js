@@ -13,11 +13,23 @@ const io = new Server(server, { cors: { origin: "*" } });
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "www")));
+
 const PRIVATE_DIR = path.join(__dirname, "private_data");
 const UPLOADS_DIR = path.join(PRIVATE_DIR, "uploads");
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 app.use("/uploads", express.static(UPLOADS_DIR));
+
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase() || ".bin";
+    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const randomPart = Math.random().toString(36).substring(2, 7);
+    cb(null, `gupino_${datePart}_${Date.now()}_${randomPart}${ext}`);
+  }
+});
+const upload = multer({ storage });
 
 const DB_FILE = path.join(PRIVATE_DIR, "gupino-data.json");
 let db = { users: {}, chats: {}, posts: [], calls: [] };
@@ -27,14 +39,6 @@ if (fs.existsSync(DB_FILE)) {
 }
 function saveDB() {
   if (!fs.existsSync(PRIVATE_DIR)) fs.mkdirSync(PRIVATE_DIR, { recursive: true });
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
-}
-});
-const upload = multer({ storage });
-
-// Database bhi private_config mein mehfooz rahega
-const DB_FILE = path.join(PRIVATE_DIR, "gupino-data.json");
-function saveDB() {
   fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 }
 
@@ -49,6 +53,7 @@ app.post("/api/send-otp", (req, res) => {
   pendingOtps[phone] = otp;
   console.log(`\n[GUPINO OTP] Code for ${phone}: ${otp}\n`);
   res.json({ success: true, testOtp: otp });
+});
 
 // 2. VERIFY OTP & LOGIN API
 app.post("/api/verify-otp", (req, res) => {
@@ -76,7 +81,7 @@ app.post("/api/verify-otp", (req, res) => {
   res.json({ success: true, user: db.users[phone] });
 });
 
-// 3. UPDATE PROFILE (Name, Bio, Avatar, or Phone)
+// 3. UPDATE PROFILE
 app.post("/api/update-profile", (req, res) => {
   const { phone, name, bio, avatar, newPhone } = req.body;
   const user = db.users[phone];
@@ -177,7 +182,7 @@ app.post("/api/start-chat", (req, res) => {
   res.json({ success: true, chat: liveChat, peer: targetUser });
 });
 
-// 7. GET USER DATA (Chats, Friends, Calls, & Social Posts Feed)
+// 7. GET USER DATA
 app.get("/api/dashboard/:phone", (req, res) => {
   const phone = decodeURIComponent(req.params.phone).trim();
   const me = db.users[phone];
@@ -315,8 +320,12 @@ app.post("/api/calls", (req, res) => {
   res.json({ success: true, call: callLog });
 });
 
-// 10. REAL-TIME SOCKET MESSAGING
+// 10. REAL-TIME SOCKET MESSAGING & WEBRTC CALL SIGNALING
 io.on("connection", (socket) => {
+  socket.on("register_user", (phone) => {
+    if (phone) socket.join(`user_${phone}`);
+  });
+
   socket.on("join_chat", (chatId) => {
     socket.join(chatId);
   });
@@ -348,10 +357,25 @@ io.on("connection", (socket) => {
     io.to(chatId).emit("receive_message", { chatId, msg });
     io.emit("chat_activity", { chatId, msg, participants: db.chats[chatId].participants });
   });
+
+  socket.on("call_user", ({ to, from, fromName, callType, offer }) => {
+    io.to(`user_${to}`).emit("incoming_call", { from, fromName, callType, offer });
+  });
+
+  socket.on("answer_call", ({ to, answer }) => {
+    io.to(`user_${to}`).emit("call_accepted", { answer });
+  });
+
+  socket.on("ice_candidate", ({ to, candidate }) => {
+    io.to(`user_${to}`).emit("ice_candidate", { candidate });
+  });
+
+  socket.on("end_call", ({ to }) => {
+    io.to(`user_${to}`).emit("call_ended");
+  });
 });
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 8080;
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`Gupino Server running on port ${PORT}`);
 });
-
