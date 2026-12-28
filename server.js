@@ -14,7 +14,7 @@ app.use(cors());
 app.use(express.json({ limit: "50mb" }));
 app.use(express.static(path.join(__dirname, "www")));
 
-const GOOGLE_DRIVE_SCRIPT_URL = "https://google.com";
+const GOOGLE_DRIVE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx3TjRWNXQJxMCjGwUtasxHCn3GUMi75GODkvjDksuvPeBJoRzOJ6h7VajA5Ed4ioHH_w/exec";
 const uploadMem = multer({ storage: multer.memoryStorage() });
 
 const PRIVATE_DIR = path.join(__dirname, "private_data");
@@ -46,7 +46,7 @@ function saveDB() {
   fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
   fetch(GOOGLE_DRIVE_SCRIPT_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
     body: JSON.stringify({ action: "save_db", db })
   }).catch(() => {});
 }
@@ -169,7 +169,7 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
 
     const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify({
         fileName: cleanName,
         mimeType: req.file.mimetype,
@@ -207,7 +207,7 @@ app.post("/api/upload-base64", async (req, res) => {
 
     const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify({
         fileName: cleanName,
         mimeType: mimeType || "image/jpeg",
