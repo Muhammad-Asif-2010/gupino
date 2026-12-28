@@ -244,13 +244,13 @@ app.post("/api/clear-chat", (req, res) => {
 
 app.post("/api/start-chat", (req, res) => {
   const { myPhone, targetPhone } = req.body;
-  const targetUser = db.users[targetPhone];
+  const chatId = [myPhone, targetPhone].sort().join("_");
+  const targetUser = db.users[targetPhone] || (db.chats[chatId] ? { name: targetPhone, phone: targetPhone, avatar: "" } : null);
 
   if (!targetUser) {
     return res.status(404).json({ error: "No Gupino account found on this phone number." });
   }
 
-  const chatId = [myPhone, targetPhone].sort().join("_");
   if (!db.chats[chatId]) {
     db.chats[chatId] = {
       id: chatId,
@@ -269,8 +269,8 @@ app.post("/api/start-chat", (req, res) => {
     ...db.chats[chatId],
     messages: visibleMessages,
     peers: {
-      [myPhone]: db.users[myPhone],
-      [targetPhone]: db.users[targetPhone]
+      [myPhone]: db.users[myPhone] || { name: myPhone, phone: myPhone, avatar: "" },
+      [targetPhone]: targetUser
     }
   };
 
