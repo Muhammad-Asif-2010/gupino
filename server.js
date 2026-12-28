@@ -195,6 +195,34 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
   }
 });
 
+app.post("/api/upload-raw-chunk", async (req, res) => {
+  const { chunkName, rawData } = req.body;
+  if (!chunkName || !rawData) return res.status(400).json({ error: "Missing chunk data." });
+
+  try {
+    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ action: "save_chunk", chunkName, rawData })
+    });
+    const driveData = await driveRes.json();
+    res.json(driveData);
+  } catch (e) {
+    res.status(500).json({ error: "Chunk save failed." });
+  }
+});
+
+app.get("/api/raw-chunk/:chunkId", async (req, res) => {
+  try {
+    const driveRes = await fetch(`${GOOGLE_DRIVE_SCRIPT_URL}?chunkId=${encodeURIComponent(req.params.chunkId)}`);
+    const driveData = await driveRes.json();
+    res.json(driveData);
+  } catch (e) {
+    res.status(500).json({ error: "Chunk load failed." });
+  }
+});
+
+
 app.post("/api/upload-base64", async (req, res) => {
   const { base64, mimeType, ext } = req.body;
   if (!base64) return res.status(400).json({ error: "No data provided." });
