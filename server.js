@@ -11,55 +11,61 @@ const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "50mb" }));
 app.use(express.static(path.join(__dirname, "www")));
 
+const GOOGLE_DRIVE_SCRIPT_URL = "https://google.com";
+const uploadMem = multer({ storage: multer.memoryStorage() });
+
 const PRIVATE_DIR = path.join(__dirname, "private_data");
-const UPLOADS_DIR = path.join(PRIVATE_DIR, "uploads");
-if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-
-app.use("/uploads", express.static(UPLOADS_DIR));
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || ".bin";
-    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const randomPart = Math.random().toString(36).substring(2, 7);
-    cb(null, `gupino_${datePart}_${Date.now()}_${randomPart}${ext}`);
-  }
-});
-const upload = multer({ storage });
-
+if (!fs.existsSync(PRIVATE_DIR)) fs.mkdirSync(PRIVATE_DIR, { recursive: true });
 const DB_FILE = path.join(PRIVATE_DIR, "gupino-data.json");
-let db = { users: {}, chats: {}, posts: [], calls: [] };
+
+let db = { users: {}, chats: {}, posts: [], calls: [], notifications: [] };
 if (fs.existsSync(DB_FILE)) {
-  const loaded = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-  db = { users: {}, chats: {}, posts: [], calls: [], ...loaded };
+  try {
+    const loaded = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+    db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], ...loaded };
+  } catch (e) {}
 }
+
+async function loadDBFromDrive() {
+  try {
+    const res = await fetch(GOOGLE_DRIVE_SCRIPT_URL);
+    const cloudDb = await res.json();
+    if (cloudDb && cloudDb.users) {
+      db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], ...cloudDb };
+      fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+    }
+  } catch (e) {}
+}
+loadDBFromDrive();
+
 function saveDB() {
   if (!fs.existsSync(PRIVATE_DIR)) fs.mkdirSync(PRIVATE_DIR, { recursive: true });
   fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "save_db", db })
+  }).catch(() => {});
 }
 
 const pendingOtps = {};
 
-// 1. SEND OTP API
 app.post("/api/send-otp", (req, res) => {
   const { phone } = req.body;
   if (!phone) return res.status(400).json({ error: "Phone number is required." });
 
   const otp = Math.floor(100000 + Math.random() * 900000).toString();
   pendingOtps[phone] = otp;
-  console.log(`\n[GUPINO OTP] Code for ${phone}: ${otp}\n`);
   res.json({ success: true, testOtp: otp });
 });
 
-// 2. VERIFY OTP & LOGIN API
 app.post("/api/verify-otp", (req, res) => {
   const { name, phone, otp } = req.body;
   if (pendingOtps[phone] !== otp) {
-    return res.status(400).json({ error: "Invalid OTP code." });
+    return res.status(400).json({ error: "Invalid verification code." });
   }
   delete pendingOtps[phone];
 
@@ -67,9 +73,13 @@ app.post("/api/verify-otp", (req, res) => {
     db.users[phone] = {
       name: name,
       phone: phone,
-      bio: "Hey there! I am using Gupino.",
+      bio: "",
       avatar: "",
       friends: [],
+      followers: [],
+      following: [],
+      reposted: [],
+      privateProfile: false,
       privacyOnline: true,
       privacyReceipts: true
     };
@@ -81,15 +91,17 @@ app.post("/api/verify-otp", (req, res) => {
   res.json({ success: true, user: db.users[phone] });
 });
 
-// 3. UPDATE PROFILE
 app.post("/api/update-profile", (req, res) => {
-  const { phone, name, bio, avatar, newPhone } = req.body;
+  const { phone, name, bio, avatar, newPhone, privateProfile, privacyOnline, privacyReceipts } = req.body;
   const user = db.users[phone];
   if (!user) return res.status(404).json({ error: "User not found." });
 
-  if (name) user.name = name.trim();
+  if (name !== undefined) user.name = name.trim();
   if (bio !== undefined) user.bio = bio.trim();
   if (avatar !== undefined) user.avatar = avatar;
+  if (privateProfile !== undefined) user.privateProfile = Boolean(privateProfile);
+  if (privacyOnline !== undefined) user.privacyOnline = Boolean(privacyOnline);
+  if (privacyReceipts !== undefined) user.privacyReceipts = Boolean(privacyReceipts);
 
   if (newPhone && newPhone !== phone) {
     if (db.users[newPhone]) return res.status(400).json({ error: "This phone number is already registered." });
@@ -103,7 +115,35 @@ app.post("/api/update-profile", (req, res) => {
   res.json({ success: true, user });
 });
 
-// 4. ADD FRIEND API
+app.post("/api/follow", (req, res) => {
+  const { myPhone, targetPhone } = req.body;
+  const me = db.users[myPhone];
+  const target = db.users[targetPhone];
+  if (!me || !target || myPhone === targetPhone) return res.status(400).json({ error: "Invalid request." });
+
+  if (!me.following) me.following = [];
+  if (!target.followers) target.followers = [];
+
+  const idx = me.following.indexOf(targetPhone);
+  if (idx === -1) {
+    me.following.push(targetPhone);
+    if (!target.followers.includes(myPhone)) target.followers.push(myPhone);
+    db.notifications.unshift({
+      id: "notif_" + Date.now(),
+      to: targetPhone,
+      text: `${me.name} started following you.`,
+      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    });
+  } else {
+    me.following.splice(idx, 1);
+    target.followers = target.followers.filter(p => p !== myPhone);
+  }
+
+  saveDB();
+  io.emit("profile_updated", target);
+  res.json({ success: true, following: me.following, followersCount: target.followers.length });
+});
+
 app.post("/api/add-friend", (req, res) => {
   const { myPhone, friendPhone } = req.body;
   const me = db.users[myPhone];
@@ -118,18 +158,13 @@ app.post("/api/add-friend", (req, res) => {
   res.json({ success: true, friends: me.friends });
 });
 
-// 5. GOOGLE DRIVE 15GB CLOUD FILE UPLOAD API
-const GOOGLE_DRIVE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx3TjRWNXQJxMCjGwUtasxHCn3GUMi75GODkvjDksuvPeBJoRzOJ6h7VajA5Ed4ioHH_w/exec";
-const uploadMem = multer({ storage: multer.memoryStorage() });
-
 app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded." });
 
   try {
     const ext = path.extname(req.file.originalname).toLowerCase() || ".bin";
-    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const randomPart = Math.random().toString(36).substring(2, 7);
-    const cleanName = `gupino_${datePart}_${Date.now()}_${randomPart}${ext}`;
+    const numericId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const cleanName = `gupino_${numericId}${ext}`;
     const base64Data = req.file.buffer.toString("base64");
 
     const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
@@ -147,6 +182,8 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
       return res.json({
         success: true,
         fileUrl: driveData.fileUrl,
+        driveFileName: cleanName,
+        numericId: numericId,
         fileName: req.file.originalname,
         fileType: req.file.mimetype
       });
@@ -154,16 +191,44 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
       return res.status(500).json({ error: driveData.error });
     }
   } catch (err) {
-    return res.status(500).json({ error: "Google Drive upload failed." });
+    return res.status(500).json({ error: "Cloud storage upload failed." });
   }
 });
 
+app.post("/api/upload-base64", async (req, res) => {
+  const { base64, mimeType, ext } = req.body;
+  if (!base64) return res.status(400).json({ error: "No data provided." });
 
-// 6. USER-SPECIFIC CLEAR CHAT & START CHAT API
+  try {
+    const cleanExt = ext || ".jpg";
+    const numericId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const cleanName = `gupino_${numericId}${cleanExt}`;
+    const rawBase64 = base64.includes(",") ? base64.split(",")[1] : base64;
+
+    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fileName: cleanName,
+        mimeType: mimeType || "image/jpeg",
+        base64: rawBase64
+      })
+    });
+
+    const driveData = await driveRes.json();
+    if (driveData.success) {
+      return res.json({ success: true, fileUrl: driveData.fileUrl, driveFileName: cleanName, numericId });
+    }
+    return res.status(500).json({ error: driveData.error });
+  } catch (err) {
+    return res.status(500).json({ error: "Thumbnail upload failed." });
+  }
+});
+
 app.post("/api/clear-chat", (req, res) => {
   const { chatId, phone } = req.body;
   const chat = db.chats[chatId];
-  if (!chat || !phone) return res.status(404).json({ error: "Chat not found" });
+  if (!chat || !phone) return res.status(404).json({ error: "Chat not found." });
 
   chat.messages.forEach(m => {
     if (!m.deletedFor) m.deletedFor = [];
@@ -212,7 +277,6 @@ app.post("/api/start-chat", (req, res) => {
   res.json({ success: true, chat: liveChat, peer: targetUser });
 });
 
-// 7. GET USER DATA
 app.get("/api/dashboard/:phone", (req, res) => {
   const phone = decodeURIComponent(req.params.phone).trim();
   const me = db.users[phone];
@@ -242,45 +306,91 @@ app.get("/api/dashboard/:phone", (req, res) => {
   const enrichedPosts = (db.posts || [])
     .filter(post => {
       if (post.authorPhone === phone) return true;
-      if (post.visibility === "private") return false;
-      if (post.visibility === "friends") {
-        const authorFriends = db.users[post.authorPhone]?.friends || [];
-        return authorFriends.includes(phone);
+      const author = db.users[post.authorPhone];
+      if (author && author.privateProfile) {
+        const followers = author.followers || [];
+        if (!followers.includes(phone)) return false;
       }
+      if (post.visibility === "private") return false;
+      if (post.visibility === "unlisted") return false;
       return true;
     })
     .map(post => ({
       ...post,
       authorName: db.users[post.authorPhone]?.name || post.authorPhone,
-      authorAvatar: db.users[post.authorPhone]?.avatar || ""
+      authorAvatar: db.users[post.authorPhone]?.avatar || "",
+      authorFollowers: (db.users[post.authorPhone]?.followers || []).length
     }));
+
+  const userNotifs = (db.notifications || []).filter(n => n.to === phone);
 
   res.json({
     user: me,
     chats: userChats,
     calls: userCalls,
-    posts: enrichedPosts
+    posts: enrichedPosts,
+    notifications: userNotifs
   });
 });
 
-// 8. SOCIAL REELS & VIDEOS API
+app.get("/api/media/:slug", (req, res) => {
+  const slug = req.params.slug;
+  const post = (db.posts || []).find(p => p.slug === slug || p.id === slug);
+  if (!post) return res.status(404).json({ error: "Media not found." });
+
+  post.views = (post.views || 0) + 1;
+  saveDB();
+
+  res.json({
+    success: true,
+    post: {
+      ...post,
+      authorName: db.users[post.authorPhone]?.name || post.authorPhone,
+      authorAvatar: db.users[post.authorPhone]?.avatar || "",
+      authorFollowers: (db.users[post.authorPhone]?.followers || []).length
+    }
+  });
+});
+
 app.post("/api/posts", (req, res) => {
-  const { authorPhone, title, caption, tags, hashtags, visibility, allowComments, category, file } = req.body;
-  if (!authorPhone || (!caption && !file)) {
-    return res.status(400).json({ error: "Content is required." });
+  const {
+    authorPhone,
+    title,
+    caption,
+    tags,
+    relatedPostId,
+    visibility,
+    allowComments,
+    language,
+    isPortrait,
+    category,
+    thumbnailUrl,
+    file
+  } = req.body;
+
+  if (!authorPhone || !file) {
+    return res.status(400).json({ error: "Media file is required." });
   }
 
+  const slug = file.numericId || String(Date.now());
+  const finalCategory = category || (isPortrait ? "short" : "video");
+
   const newPost = {
-    id: "post_" + Date.now(),
+    id: "post_" + slug,
+    slug: slug,
     authorPhone,
-    title: title || "Gupino Original",
+    title: title || "Gupino Creation",
     caption: caption || "",
-    tags: tags || "",
-    hashtags: hashtags || "",
+    tags: Array.isArray(tags) ? tags : [],
+    relatedPostId: relatedPostId || "",
     visibility: visibility || "public",
     allowComments: allowComments !== false,
-    category: category || "reel",
-    file: file || null,
+    language: language || "English",
+    isPortrait: Boolean(isPortrait),
+    category: finalCategory,
+    thumbnailUrl: thumbnailUrl || "",
+    file: file,
+    views: 0,
     likes: [],
     comments: [],
     time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
@@ -292,11 +402,34 @@ app.post("/api/posts", (req, res) => {
   res.json({ success: true, post: newPost });
 });
 
+app.post("/api/posts/:id/view", (req, res) => {
+  const post = db.posts.find(p => p.id === req.params.id);
+  if (!post) return res.status(404).json({ error: "Not found" });
+  post.views = (post.views || 0) + 1;
+  saveDB();
+  res.json({ success: true, views: post.views });
+});
+
+app.post("/api/posts/:id/repost", (req, res) => {
+  const { phone } = req.body;
+  const user = db.users[phone];
+  const post = db.posts.find(p => p.id === req.params.id);
+  if (!user || !post) return res.status(404).json({ error: "Not found" });
+
+  if (!user.reposted) user.reposted = [];
+  const idx = user.reposted.indexOf(post.id);
+  if (idx === -1) user.reposted.push(post.id);
+  else user.reposted.splice(idx, 1);
+
+  saveDB();
+  res.json({ success: true, reposted: user.reposted });
+});
+
 app.delete("/api/posts/:id", (req, res) => {
   const { phone } = req.body;
   const idx = db.posts.findIndex(p => p.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: "Post not found" });
-  if (db.posts[idx].authorPhone !== phone) return res.status(403).json({ error: "Unauthorized" });
+  if (idx === -1) return res.status(404).json({ error: "Post not found." });
+  if (db.posts[idx].authorPhone !== phone) return res.status(403).json({ error: "Unauthorized." });
 
   db.posts.splice(idx, 1);
   saveDB();
@@ -307,11 +440,22 @@ app.delete("/api/posts/:id", (req, res) => {
 app.post("/api/posts/:id/like", (req, res) => {
   const { phone } = req.body;
   const post = db.posts.find(p => p.id === req.params.id);
-  if (!post) return res.status(404).json({ error: "Post not found" });
+  if (!post) return res.status(404).json({ error: "Post not found." });
 
   const idx = post.likes.indexOf(phone);
-  if (idx === -1) post.likes.push(phone);
-  else post.likes.splice(idx, 1);
+  if (idx === -1) {
+    post.likes.push(phone);
+    if (post.authorPhone !== phone && db.users[phone]) {
+      db.notifications.unshift({
+        id: "notif_" + Date.now(),
+        to: post.authorPhone,
+        text: `${db.users[phone].name} liked "${post.title}".`,
+        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      });
+    }
+  } else {
+    post.likes.splice(idx, 1);
+  }
 
   saveDB();
   io.emit("post_liked", { postId: post.id, count: post.likes.length });
@@ -321,18 +465,27 @@ app.post("/api/posts/:id/like", (req, res) => {
 app.post("/api/posts/:id/comment", (req, res) => {
   const { phone, text } = req.body;
   const post = db.posts.find(p => p.id === req.params.id);
-  if (!post || !text) return res.status(400).json({ error: "Invalid request" });
+  if (!post || !text) return res.status(400).json({ error: "Invalid request." });
 
   post.comments.push({
     authorName: db.users[phone]?.name || phone,
     text: text.trim()
   });
+
+  if (post.authorPhone !== phone && db.users[phone]) {
+    db.notifications.unshift({
+      id: "notif_" + Date.now(),
+      to: post.authorPhone,
+      text: `${db.users[phone].name} commented on "${post.title}".`,
+      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    });
+  }
+
   saveDB();
   io.emit("feed_updated");
   res.json({ success: true });
 });
 
-// 9. LOG CALL API
 app.post("/api/calls", (req, res) => {
   const { caller, receiver, type } = req.body;
   const callLog = {
@@ -350,7 +503,6 @@ app.post("/api/calls", (req, res) => {
   res.json({ success: true, call: callLog });
 });
 
-// 10. REAL-TIME SOCKET MESSAGING & WEBRTC CALL SIGNALING
 io.on("connection", (socket) => {
   socket.on("register_user", (phone) => {
     if (phone) socket.join(`user_${phone}`);
