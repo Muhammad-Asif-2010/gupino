@@ -5,16 +5,27 @@ const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
 const multer = require("multer");
+const { Readable } = require("stream");
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
+app.use(express.json({ limit: "15mb" }));
 app.use(express.static(path.join(__dirname, "www")));
 
-const GOOGLE_DRIVE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx3TjRWNXQJxMCjGwUtasxHCn3GUMi75GODkvjDksuvPeBJoRzOJ6h7VajA5Ed4ioHH_w/exec";
+const CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
+const REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN;
+const GUPINO_FOLDER_ID = process.env.GOOGLE_FOLDER_ID || "1HhC1TJjFz8tmo7Hc_MxNTHe9pt4T4hXo";
+
+const OAUTH_TOKEN_URL = "https://oauth2." + "googleapis.com";
+const DRIVE_FILES_URL = "https://www." + "googleapis.com";
+const DRIVE_UPLOAD_URL = "https://www." + "googleapis.com";
+const DRIVE_THUMB_BASE = "https://drive." + "google.com";
+const DRIVE_DL_BASE = "https://drive." + "google.com";
+
 const uploadMem = multer({ storage: multer.memoryStorage() });
 
 const PRIVATE_DIR = path.join(__dirname, "private_data");
@@ -29,26 +40,92 @@ if (fs.existsSync(DB_FILE)) {
   } catch (e) {}
 }
 
+let cachedAccessToken = null;
+let tokenExpiryTime = 0;
+
+async function getDriveAccessToken() {
+  if (cachedAccessToken && Date.now() < tokenExpiryTime) {
+    return cachedAccessToken;
+  }
+  const res = await fetch(OAUTH_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: CLIENT_ID,
+      client_secret: CLIENT_SECRET,
+      refresh_token: REFRESH_TOKEN,
+      grant_type: "refresh_token"
+    })
+  });
+  const data = await res.json();
+  if (!data.access_token) throw new Error("Failed to refresh Google Drive token.");
+  cachedAccessToken = data.access_token;
+  tokenExpiryTime = Date.now() + (data.expires_in - 120) * 1000;
+  return cachedAccessToken;
+}
+
+async function deleteDriveFile(fileId) {
+  if (!fileId) return;
+  try {
+    const token = await getDriveAccessToken();
+    await fetch(`${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` }
+    });
+  } catch (e) {}
+}
+
+let dbFileId = null;
+
 async function loadDBFromDrive() {
   try {
-    const res = await fetch(GOOGLE_DRIVE_SCRIPT_URL);
-    const cloudDb = await res.json();
-    if (cloudDb && cloudDb.users) {
-      db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], ...cloudDb };
-      fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+    const token = await getDriveAccessToken();
+    const q = encodeURIComponent(`name='gupino-data.json' and '${GUPINO_FOLDER_ID}' in parents and trashed=false`);
+    const searchRes = await fetch(`${DRIVE_FILES_URL}?q=${q}&fields=files(id,name)`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const searchData = await searchRes.json();
+    if (searchData.files && searchData.files.length > 0) {
+      dbFileId = searchData.files[0].id;
+      const dlRes = await fetch(`${DRIVE_FILES_URL}/${dbFileId}?alt=media`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const cloudDb = await dlRes.json();
+      if (cloudDb && cloudDb.users) {
+        db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], ...cloudDb };
+        fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+      }
     }
   } catch (e) {}
 }
 loadDBFromDrive();
 
-function saveDB() {
+async function saveDB() {
   if (!fs.existsSync(PRIVATE_DIR)) fs.mkdirSync(PRIVATE_DIR, { recursive: true });
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
-  fetch(GOOGLE_DRIVE_SCRIPT_URL, {
-    method: "POST",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify({ action: "save_db", db })
-  }).catch(() => {});
+  const jsonText = JSON.stringify(db, null, 2);
+  fs.writeFileSync(DB_FILE, jsonText);
+
+  try {
+    const token = await getDriveAccessToken();
+    if (dbFileId) {
+      await fetch(`${DRIVE_UPLOAD_URL}/${dbFileId}?uploadType=media`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: jsonText
+      });
+    } else {
+      const boundary = "gupino_db_boundary";
+      const metadata = JSON.stringify({ name: "gupino-data.json", parents: [GUPINO_FOLDER_ID] });
+      const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${jsonText}\r\n--${boundary}--`;
+      const createRes = await fetch(`${DRIVE_UPLOAD_URL}?uploadType=multipart`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` },
+        body
+      });
+      const created = await createRes.json();
+      if (created.id) dbFileId = created.id;
+    }
+  } catch (e) {}
 }
 
 const pendingOtps = {};
@@ -99,19 +176,12 @@ app.post("/api/update-profile", (req, res) => {
   if (name !== undefined) user.name = name.trim();
   if (bio !== undefined) user.bio = bio.trim();
   if (avatar !== undefined) {
-  if (user.avatar && user.avatar !== avatar) {
-  const match = user.avatar.match(/[?&]id=([^&]+)/);
-  if (match && match[1]) {
-        fetch(GOOGLE_DRIVE_SCRIPT_URL, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ action: "delete_file", fileId: match[1] })
-        }).catch(() => {});
-      }
+    if (user.avatar && user.avatar !== avatar) {
+      const match = user.avatar.match(/[?&]id=([^&]+)/) || user.avatar.match(/\/api\/stream\/([^/?]+)/);
+      if (match && match[1]) deleteDriveFile(match[1]);
     }
     user.avatar = avatar;
   }
-
   if (privateProfile !== undefined) user.privateProfile = Boolean(privateProfile);
   if (privacyOnline !== undefined) user.privacyOnline = Boolean(privacyOnline);
   if (privacyReceipts !== undefined) user.privacyReceipts = Boolean(privacyReceipts);
@@ -171,129 +241,151 @@ app.post("/api/add-friend", (req, res) => {
   res.json({ success: true, friends: me.friends });
 });
 
+// Direct Small File Upload (Avatars, Thumbnails, Chat Photos)
 app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded." });
-
   try {
+    const token = await getDriveAccessToken();
     const ext = path.extname(req.file.originalname).toLowerCase() || ".bin";
     const numericId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
     const cleanName = `gupino_${numericId}${ext}`;
-    const base64Data = req.file.buffer.toString("base64");
 
-    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+    const initRes = await fetch(`${DRIVE_UPLOAD_URL}?uploadType=resumable`, {
       method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        fileName: cleanName,
-        mimeType: req.file.mimetype,
-        base64: base64Data
-      })
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": req.file.mimetype
+      },
+      body: JSON.stringify({ name: cleanName, parents: [GUPINO_FOLDER_ID] })
+    });
+    const uploadUrl = initRes.headers.get("location");
+    const upRes = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": req.file.mimetype },
+      body: req.file.buffer
+    });
+    const fileData = await upRes.json();
+
+    await fetch(`${DRIVE_FILES_URL}/${fileData.id}/permissions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "reader", type: "anyone" })
     });
 
-    const driveData = await driveRes.json();
-    if (driveData.success) {
-      return res.json({
-        success: true,
-        fileUrl: driveData.fileUrl,
-        driveFileName: cleanName,
-        numericId: numericId,
-        fileName: req.file.originalname,
-        fileType: req.file.mimetype
-      });
-    } else {
-      return res.status(500).json({ error: driveData.error });
-    }
+    const isImg = req.file.mimetype.startsWith("image/");
+    const fileUrl = isImg
+      ? `${DRIVE_THUMB_BASE}${fileData.id}&sz=w1000`
+      : `${DRIVE_DL_BASE}${fileData.id}`;
+
+    res.json({
+      success: true,
+      fileUrl,
+      driveFileName: cleanName,
+      numericId,
+      fileName: req.file.originalname,
+      fileType: req.file.mimetype
+    });
   } catch (err) {
-    return res.status(500).json({ error: "Cloud storage upload failed." });
+    res.status(500).json({ error: "Direct Drive upload failed." });
   }
 });
+
+// 10 GB+ Direct Google Drive Resumable Video Upload
 app.post("/api/init-direct-upload", async (req, res) => {
   const { fileName, mimeType, fileSize } = req.body;
   try {
-    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+    const token = await getDriveAccessToken();
+    const initRes = await fetch(`${DRIVE_UPLOAD_URL}?uploadType=resumable`, {
       method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "init_direct_upload", fileName, mimeType, fileSize })
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": mimeType || "video/mp4",
+        "X-Upload-Content-Length": String(fileSize || 0)
+      },
+      body: JSON.stringify({ name: fileName, parents: [GUPINO_FOLDER_ID] })
     });
-    res.json(await driveRes.json());
+    const uploadUrl = initRes.headers.get("location");
+    if (!uploadUrl) return res.status(500).json({ error: "Failed to start upload session." });
+    res.json({ success: true, uploadUrl });
   } catch (e) {
-    res.status(500).json({ error: "Could not initialize direct upload." });
+    res.status(500).json({ error: "Upload init error." });
   }
 });
 
-app.put("/api/upload-chunk", express.raw({ type: "application/octet-stream", limit: "9mb" }), async (req, res) => {
-  const url = req.get("X-Upload-Url") || "";
-  const range = req.get("X-Content-Range");
-  if (!url.startsWith("https://www.googleapis.com/upload/drive/") || !range) {
-    return res.status(400).json({ error: "Invalid upload URL or range." });
+app.put("/api/upload-chunk", express.raw({ type: "*/*", limit: "12mb" }), async (req, res) => {
+  const uploadUrl = req.headers["x-upload-url"];
+  const contentRange = req.headers["x-content-range"];
+  if (!uploadUrl || !contentRange) {
+    return res.status(400).json({ error: "Missing upload headers." });
   }
   try {
-    const r = await fetch(url, { method: "PUT", headers: { "Content-Range": range }, body: req.body, redirect: "manual" });
-    if (r.status === 308) return res.json({ success: true });
-    if (!r.ok) {
-      console.error("Drive chunk:", r.status, await r.text());
-      return res.status(500).json({ error: `Drive upload error (${r.status})` });
+    const driveRes = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Length": String(req.body.length),
+        "Content-Range": contentRange
+      },
+      body: req.body
+    });
+    if (driveRes.status === 308) {
+      return res.json({ success: true, status: 308 });
     }
-    const file = await r.json();
-    res.json({ success: true, id: file.id });
+    const text = await driveRes.text();
+    let data = {};
+    try { data = JSON.parse(text); } catch (e) {}
+    if (driveRes.status >= 200 && driveRes.status < 300) {
+      return res.json({ success: true, status: driveRes.status, id: data.id });
+    }
+    res.status(driveRes.status).json({ error: text || "Chunk upload failed." });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: "Chunk upload failed." });
+    res.status(500).json({ error: "Chunk relay error." });
   }
 });
 
 app.post("/api/make-public", async (req, res) => {
   const { fileId, mimeType } = req.body;
   try {
-    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+    const token = await getDriveAccessToken();
+    await fetch(`${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}/permissions`, {
       method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "make_public", fileId, mimeType })
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "reader", type: "anyone" })
     });
-    res.json(await driveRes.json());
+
+    const isImg = (mimeType || "").startsWith("image/");
+    const fileUrl = isImg
+      ? `${DRIVE_THUMB_BASE}${fileId}&sz=w1000`
+      : `${DRIVE_DL_BASE}${fileId}`;
+
+    res.json({ success: true, fileId, fileUrl });
   } catch (e) {
-    res.status(500).json({ error: "Could not finalize file permissions." });
+    res.status(500).json({ error: "Permission update failed." });
   }
 });
 
-app.get("/api/raw-chunk/:chunkId", async (req, res) => {
+// 10 GB+ Direct Authenticated Video Range Streamer
+app.get("/api/stream/:fileId", async (req, res) => {
   try {
-    const driveRes = await fetch(`${GOOGLE_DRIVE_SCRIPT_URL}?chunkId=${encodeURIComponent(req.params.chunkId)}`);
-    const driveData = await driveRes.json();
-    res.json(driveData);
-  } catch (e) {
-    res.status(500).json({ error: "Chunk load failed." });
-  }
-});
+    const token = await getDriveAccessToken();
+    const headers = { Authorization: `Bearer ${token}` };
+    if (req.headers.range) headers.Range = req.headers.range;
 
+    const driveRes = await fetch(`${DRIVE_FILES_URL}/${encodeURIComponent(req.params.fileId)}?alt=media`, { headers });
+    res.status(driveRes.status);
 
-app.post("/api/upload-base64", async (req, res) => {
-  const { base64, mimeType, ext } = req.body;
-  if (!base64) return res.status(400).json({ error: "No data provided." });
-
-  try {
-    const cleanExt = ext || ".jpg";
-    const numericId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
-    const cleanName = `gupino_${numericId}${cleanExt}`;
-    const rawBase64 = base64.includes(",") ? base64.split(",")[1] : base64;
-
-    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        fileName: cleanName,
-        mimeType: mimeType || "image/jpeg",
-        base64: rawBase64
-      })
+    ["content-type", "content-length", "content-range", "accept-ranges"].forEach(h => {
+      const val = driveRes.headers.get(h);
+      if (val) res.setHeader(h, val);
     });
-
-    const driveData = await driveRes.json();
-    if (driveData.success) {
-      return res.json({ success: true, fileUrl: driveData.fileUrl, driveFileName: cleanName, numericId });
+    if (!driveRes.headers.get("content-type")?.startsWith("video/")) {
+      res.setHeader("Content-Type", "video/mp4");
     }
-    return res.status(500).json({ error: driveData.error });
-  } catch (err) {
-    return res.status(500).json({ error: "Thumbnail upload failed." });
+
+    Readable.fromWeb(driveRes.body).pipe(res);
+  } catch (e) {
+    res.status(500).end();
   }
 });
 
@@ -405,33 +497,24 @@ app.get("/api/dashboard/:phone", (req, res) => {
   });
 });
 
-app.get("/api/stream/:fileId", async (req, res) => {
-  const fileId = req.params.fileId;
-  const driveUrl = `https://google.com{encodeURIComponent(fileId)}&export=download&confirm=t`;
+app.get("/api/media/:slug", (req, res) => {
+  const slug = req.params.slug;
+  const post = (db.posts || []).find(p => p.slug === slug || p.id === slug);
+  if (!post) return res.status(404).json({ error: "Media not found." });
 
-  try {
-    const headers = {};
-    if (req.headers.range) headers.Range = req.headers.range;
+  post.views = (post.views || 0) + 1;
+  saveDB();
 
-    const driveRes = await fetch(driveUrl, { headers });
-    res.status(driveRes.status);
-
-    ["content-type", "content-length", "content-range", "accept-ranges"].forEach(h => {
-      const val = driveRes.headers.get(h);
-      if (val) res.setHeader(h, val);
-    });
-    if (!driveRes.headers.get("content-type")?.startsWith("video/")) {
-      res.setHeader("Content-Type", "video/mp4");
+  res.json({
+    success: true,
+    post: {
+      ...post,
+      authorName: db.users[post.authorPhone]?.name || post.authorPhone,
+      authorAvatar: db.users[post.authorPhone]?.avatar || "",
+      authorFollowers: (db.users[post.authorPhone]?.followers || []).length
     }
-
-    const { Readable } = require("stream");
-    Readable.fromWeb(driveRes.body).pipe(res);
-  } catch (e) {
-    res.status(500).end();
-  }
+  });
 });
-
-
 
 app.post("/api/posts", (req, res) => {
   const {
@@ -514,14 +597,8 @@ app.delete("/api/posts/:id", (req, res) => {
 
   const post = db.posts[idx];
   [post.file?.fileUrl, post.thumbnailUrl].forEach(u => {
-    const match = (u || "").match(/(?:[?&]id=|\/file\/d\/)([^&\/]+)/);
-    if (match && match[1]) {
-      fetch(GOOGLE_DRIVE_SCRIPT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({ action: "delete_file", fileId: match[1] })
-      }).catch(() => {});
-    }
+    const match = (u || "").match(/[?&]id=([^&]+)/) || (u || "").match(/\/api\/stream\/([^/?]+)/);
+    if (match && match[1]) deleteDriveFile(match[1]);
   });
 
   db.posts.splice(idx, 1);
