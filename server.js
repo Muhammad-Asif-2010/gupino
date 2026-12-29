@@ -6,6 +6,7 @@ const fs = require("fs");
 const path = require("path");
 const multer = require("multer");
 const { Readable } = require("stream");
+const webpush = require("web-push");
 
 const app = express();
 const server = http.createServer(app);
@@ -18,7 +19,7 @@ app.use(express.static(path.join(__dirname, "www")));
 const CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
 const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
 const REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN;
-const GUPINO_FOLDER_ID = process.env.GOOGLE_FOLDER_ID || "1HhC1TJjFz8tmo7Hc_MxNTHe9pt4T4hXo";
+const GUPINO_FOLDER_ID = process.env.GOOGLE_FOLDER_ID || "1HGCiTZJfzBfmo7NcJAwNfHs9pI4T4hXo";
 
 const OAUTH_HOST = ["oauth2", "googleapis", "com"].join(".");
 const API_HOST = ["www", "googleapis", "com"].join(".");
@@ -36,13 +37,25 @@ const PRIVATE_DIR = path.join(__dirname, "private_data");
 if (!fs.existsSync(PRIVATE_DIR)) fs.mkdirSync(PRIVATE_DIR, { recursive: true });
 const DB_FILE = path.join(PRIVATE_DIR, "gupino-data.json");
 
-let db = { users: {}, chats: {}, posts: [], calls: [], notifications: [] };
+let db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], vapidKeys: null };
 if (fs.existsSync(DB_FILE)) {
   try {
     const loaded = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-    db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], ...loaded };
+    db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], vapidKeys: null, ...loaded };
   } catch (e) {}
 }
+
+function initVapid() {
+  if (!db.vapidKeys || !db.vapidKeys.publicKey || !db.vapidKeys.privateKey) {
+    db.vapidKeys = webpush.generateVAPIDKeys();
+  }
+  webpush.setVapidDetails(
+    "mailto:support@gupino.vectovision.net",
+    db.vapidKeys.publicKey,
+    db.vapidKeys.privateKey
+  );
+}
+initVapid();
 
 let cachedAccessToken = null;
 let tokenExpiryTime = 0;
@@ -98,7 +111,10 @@ async function loadDBFromDrive() {
       });
       const cloudDb = await dlRes.json();
       if (cloudDb && cloudDb.users) {
+        const currentVapid = db.vapidKeys;
         db = { users: {}, chats: {}, posts: [], calls: [], notifications: [], ...cloudDb };
+        if (!db.vapidKeys) db.vapidKeys = currentVapid;
+        initVapid();
         fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
       }
     }
@@ -134,6 +150,55 @@ async function saveDB() {
   } catch (e) {}
 }
 
+async function sendBackgroundPush(targetPhone, payloadObj) {
+  const targetUser = db.users[targetPhone];
+  if (!targetUser || !Array.isArray(targetUser.pushSubscriptions) || targetUser.pushSubscriptions.length === 0) {
+    return;
+  }
+
+  const validSubs = [];
+  for (const sub of targetUser.pushSubscriptions) {
+    try {
+      await webpush.sendNotification(sub, JSON.stringify(payloadObj), {
+        TTL: payloadObj.type === "incoming_call" ? 45 : 3600,
+        urgency: "high"
+      });
+      validSubs.push(sub);
+    } catch (err) {
+      if (err.statusCode !== 404 && err.statusCode !== 410) {
+        validSubs.push(sub);
+      }
+    }
+  }
+
+  if (validSubs.length !== targetUser.pushSubscriptions.length) {
+    targetUser.pushSubscriptions = validSubs;
+    saveDB();
+  }
+}
+
+// Push Subscription Endpoints
+app.get("/api/vapid-public-key", (req, res) => {
+  initVapid();
+  res.json({ publicKey: db.vapidKeys.publicKey });
+});
+
+app.post("/api/push-subscribe", (req, res) => {
+  const { phone, subscription } = req.body;
+  const user = db.users[phone];
+  if (!user || !subscription || !subscription.endpoint) {
+    return res.status(400).json({ error: "Invalid push subscription." });
+  }
+
+  if (!Array.isArray(user.pushSubscriptions)) user.pushSubscriptions = [];
+  const exists = user.pushSubscriptions.some(s => s.endpoint === subscription.endpoint);
+  if (!exists) {
+    user.pushSubscriptions.push(subscription);
+    saveDB();
+  }
+  res.json({ success: true });
+});
+
 const pendingOtps = {};
 
 app.post("/api/send-otp", (req, res) => {
@@ -162,6 +227,7 @@ app.post("/api/verify-otp", (req, res) => {
       followers: [],
       following: [],
       reposted: [],
+      pushSubscriptions: [],
       privateProfile: false,
       privacyOnline: true,
       privacyReceipts: true
@@ -247,7 +313,6 @@ app.post("/api/add-friend", (req, res) => {
   res.json({ success: true, friends: me.friends });
 });
 
-// Direct Small File Upload (Avatars, Thumbnails, Chat Photos)
 app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded." });
   try {
@@ -266,6 +331,10 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
       body: JSON.stringify({ name: cleanName, parents: [GUPINO_FOLDER_ID] })
     });
     const uploadUrl = initRes.headers.get("location");
+    if (!uploadUrl) {
+      const errText = await initRes.text();
+      throw new Error(errText || "Failed to start upload.");
+    }
     const upRes = await fetch(uploadUrl, {
       method: "PUT",
       headers: { "Content-Type": req.file.mimetype },
@@ -293,13 +362,10 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
       fileType: req.file.mimetype
     });
   } catch (err) {
-    console.error("Drive Upload Error:", err);
     res.status(500).json({ error: err.message || "Direct Drive upload failed." });
   }
-
 });
 
-// 10 GB+ Direct Google Drive Resumable Video Upload
 app.post("/api/init-direct-upload", async (req, res) => {
   const { fileName, mimeType, fileSize } = req.body;
   try {
@@ -373,7 +439,6 @@ app.post("/api/make-public", async (req, res) => {
   }
 });
 
-// 10 GB+ Direct Authenticated Video Range Streamer
 app.get("/api/stream/:fileId", async (req, res) => {
   try {
     const token = await getDriveAccessToken();
@@ -681,9 +746,16 @@ app.post("/api/calls", (req, res) => {
   res.json({ success: true, call: callLog });
 });
 
+const pendingCalls = {};
+
 io.on("connection", (socket) => {
   socket.on("register_user", (phone) => {
-    if (phone) socket.join(`user_${phone}`);
+    if (phone) {
+      socket.join(`user_${phone}`);
+      if (pendingCalls[phone] && Date.now() - pendingCalls[phone].timestamp < 45000) {
+        socket.emit("incoming_call", pendingCalls[phone]);
+      }
+    }
   });
 
   socket.on("join_chat", (chatId) => {
@@ -716,13 +788,35 @@ io.on("connection", (socket) => {
 
     io.to(chatId).emit("receive_message", { chatId, msg });
     io.emit("chat_activity", { chatId, msg, participants: db.chats[chatId].participants });
+
+    const recipient = db.chats[chatId].participants.find(p => p !== sender);
+    if (recipient) {
+      sendBackgroundPush(recipient, {
+        type: "chat_message",
+        title: msg.senderName,
+        body: file ? `Sent an attachment: ${file.fileName}` : text,
+        url: `/#/chat/${encodeURIComponent(sender)}`
+      });
+    }
   });
 
   socket.on("call_user", ({ to, from, fromName, callType, offer }) => {
-    io.to(`user_${to}`).emit("incoming_call", { from, fromName, callType, offer });
+    const callData = { from, fromName, callType, offer, timestamp: Date.now() };
+    pendingCalls[to] = callData;
+    io.to(`user_${to}`).emit("incoming_call", callData);
+
+    sendBackgroundPush(to, {
+      type: "incoming_call",
+      title: `Incoming ${callType}`,
+      body: `${fromName || from} is calling you on Gupino...`,
+      from,
+      fromName: fromName || from,
+      callType
+    });
   });
 
   socket.on("answer_call", ({ to, answer }) => {
+    if (pendingCalls[to]) delete pendingCalls[to];
     io.to(`user_${to}`).emit("call_accepted", { answer });
   });
 
@@ -731,6 +825,10 @@ io.on("connection", (socket) => {
   });
 
   socket.on("end_call", ({ to }) => {
+    if (pendingCalls[to]) delete pendingCalls[to];
+    Object.keys(pendingCalls).forEach(k => {
+      if (pendingCalls[k].from === to) delete pendingCalls[k];
+    });
     io.to(`user_${to}`).emit("call_ended");
   });
 });
