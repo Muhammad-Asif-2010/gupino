@@ -20,11 +20,11 @@ const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
 const REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN;
 const GUPINO_FOLDER_ID = process.env.GOOGLE_FOLDER_ID || "1HhC1TJjFz8tmo7Hc_MxNTHe9pt4T4hXo";
 
-const OAUTH_TOKEN_URL = "https://oauth2." + "googleapis.com";
-const DRIVE_FILES_URL = "https://www." + "googleapis.com";
-const DRIVE_UPLOAD_URL = "https://www." + "googleapis.com";
-const DRIVE_THUMB_BASE = "https://drive." + "google.com";
-const DRIVE_DL_BASE = "https://drive." + "google.com";
+const OAUTH_TOKEN_URL = "https://oauth2." + "googleapis.com" + "/token";
+const DRIVE_FILES_URL = "https://www." + "googleapis.com" + "/drive/v3/files";
+const DRIVE_UPLOAD_URL = "https://www." + "googleapis.com" + "/upload/drive/v3/files";
+const DRIVE_THUMB_BASE = "https://drive." + "google.com" + "/thumbnail?id=";
+const DRIVE_DL_BASE = "https://drive." + "google.com" + "/uc?export=download&id=";
 
 const uploadMem = multer({ storage: multer.memoryStorage() });
 
