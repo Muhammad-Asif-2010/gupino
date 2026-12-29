@@ -405,24 +405,32 @@ app.get("/api/dashboard/:phone", (req, res) => {
   });
 });
 
-app.get("/api/media/:slug", (req, res) => {
-  const slug = req.params.slug;
-  const post = (db.posts || []).find(p => p.slug === slug || p.id === slug);
-  if (!post) return res.status(404).json({ error: "Media not found." });
+app.get("/api/stream/:fileId", async (req, res) => {
+  const fileId = req.params.fileId;
+  const driveUrl = `https://google.com{encodeURIComponent(fileId)}&export=download&confirm=t`;
 
-  post.views = (post.views || 0) + 1;
-  saveDB();
+  try {
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
 
-  res.json({
-    success: true,
-    post: {
-      ...post,
-      authorName: db.users[post.authorPhone]?.name || post.authorPhone,
-      authorAvatar: db.users[post.authorPhone]?.avatar || "",
-      authorFollowers: (db.users[post.authorPhone]?.followers || []).length
+    const driveRes = await fetch(driveUrl, { headers });
+    res.status(driveRes.status);
+
+    ["content-type", "content-length", "content-range", "accept-ranges"].forEach(h => {
+      const val = driveRes.headers.get(h);
+      if (val) res.setHeader(h, val);
+    });
+    if (!driveRes.headers.get("content-type")?.startsWith("video/")) {
+      res.setHeader("Content-Type", "video/mp4");
     }
-  });
+
+    const { Readable } = require("stream");
+    Readable.fromWeb(driveRes.body).pipe(res);
+  } catch (e) {
+    res.status(500).end();
+  }
 });
+
 
 app.post("/api/posts", (req, res) => {
   const {
