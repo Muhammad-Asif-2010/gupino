@@ -98,7 +98,20 @@ app.post("/api/update-profile", (req, res) => {
 
   if (name !== undefined) user.name = name.trim();
   if (bio !== undefined) user.bio = bio.trim();
-  if (avatar !== undefined) user.avatar = avatar;
+  if (avatar !== undefined) {
+  if (user.avatar && user.avatar !== avatar) {
+  const match = user.avatar.match(/[?&]id=([^&]+)/);
+  if (match && match[1]) {
+        fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "delete_file", fileId: match[1] })
+        }).catch(() => {});
+      }
+    }
+    user.avatar = avatar;
+  }
+
   if (privateProfile !== undefined) user.privateProfile = Boolean(privateProfile);
   if (privacyOnline !== undefined) user.privacyOnline = Boolean(privacyOnline);
   if (privacyReceipts !== undefined) user.privacyReceipts = Boolean(privacyReceipts);
@@ -195,7 +208,7 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
   }
 });
 
-app.post("/api/upload-raw-chunk", async (req, res) => {
+app.post("/api/upload-temp-chunk", async (req, res) => {
   const { chunkName, rawData } = req.body;
   if (!chunkName || !rawData) return res.status(400).json({ error: "Missing chunk data." });
 
@@ -203,14 +216,30 @@ app.post("/api/upload-raw-chunk", async (req, res) => {
     const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "save_chunk", chunkName, rawData })
+      body: JSON.stringify({ action: "temp_chunk", chunkName, rawData })
     });
-    const driveData = await driveRes.json();
-    res.json(driveData);
+    res.json(await driveRes.json());
   } catch (e) {
     res.status(500).json({ error: "Chunk save failed." });
   }
 });
+
+app.post("/api/finalize-media", async (req, res) => {
+  const { tempIds, fileName, mimeType } = req.body;
+  if (!Array.isArray(tempIds) || !fileName) return res.status(400).json({ error: "Missing media details." });
+
+  try {
+    const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ action: "finalize_media", tempIds, fileName, mimeType })
+    });
+    res.json(await driveRes.json());
+  } catch (e) {
+    res.status(500).json({ error: "Media assembly failed." });
+  }
+});
+
 
 app.get("/api/raw-chunk/:chunkId", async (req, res) => {
   try {
@@ -458,6 +487,18 @@ app.delete("/api/posts/:id", (req, res) => {
   const idx = db.posts.findIndex(p => p.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: "Post not found." });
   if (db.posts[idx].authorPhone !== phone) return res.status(403).json({ error: "Unauthorized." });
+
+  const post = db.posts[idx];
+  [post.file?.fileUrl, post.thumbnailUrl].forEach(u => {
+    const match = (u || "").match(/[?&]id=([^&]+)/);
+    if (match && match[1]) {
+      fetch(GOOGLE_DRIVE_SCRIPT_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ action: "delete_file", fileId: match[1] })
+      }).catch(() => {});
+    }
+  });
 
   db.posts.splice(idx, 1);
   saveDB();
