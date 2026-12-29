@@ -207,39 +207,54 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
     return res.status(500).json({ error: "Cloud storage upload failed." });
   }
 });
-
-app.post("/api/upload-temp-chunk", async (req, res) => {
-  const { chunkName, rawData } = req.body;
-  if (!chunkName || !rawData) return res.status(400).json({ error: "Missing chunk data." });
-
+app.post("/api/init-direct-upload", async (req, res) => {
+  const { fileName, mimeType, fileSize } = req.body;
   try {
     const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "temp_chunk", chunkName, rawData })
+      body: JSON.stringify({ action: "init_direct_upload", fileName, mimeType, fileSize })
     });
     res.json(await driveRes.json());
   } catch (e) {
-    res.status(500).json({ error: "Chunk save failed." });
+    res.status(500).json({ error: "Could not initialize direct upload." });
   }
 });
 
-app.post("/api/finalize-media", async (req, res) => {
-  const { tempIds, fileName, mimeType } = req.body;
-  if (!Array.isArray(tempIds) || !fileName) return res.status(400).json({ error: "Missing media details." });
+app.put("/api/upload-chunk", express.raw({ type: "application/octet-stream", limit: "9mb" }), async (req, res) => {
+  const url = req.get("X-Upload-Url") || "";
+  const range = req.get("X-Content-Range");
+  if (!url.startsWith("https://www.googleapis.com/upload/drive/") || !range) {
+    return res.status(400).json({ error: "Invalid upload URL or range." });
+  }
+  try {
+    const r = await fetch(url, { method: "PUT", headers: { "Content-Range": range }, body: req.body, redirect: "manual" });
+    if (r.status === 308) return res.json({ success: true });
+    if (!r.ok) {
+      console.error("Drive chunk:", r.status, await r.text());
+      return res.status(500).json({ error: `Drive upload error (${r.status})` });
+    }
+    const file = await r.json();
+    res.json({ success: true, id: file.id });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Chunk upload failed." });
+  }
+});
 
+app.post("/api/make-public", async (req, res) => {
+  const { fileId, mimeType } = req.body;
   try {
     const driveRes = await fetch(GOOGLE_DRIVE_SCRIPT_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "finalize_media", tempIds, fileName, mimeType })
+      body: JSON.stringify({ action: "make_public", fileId, mimeType })
     });
     res.json(await driveRes.json());
   } catch (e) {
-    res.status(500).json({ error: "Media assembly failed." });
+    res.status(500).json({ error: "Could not finalize file permissions." });
   }
 });
-
 
 app.get("/api/raw-chunk/:chunkId", async (req, res) => {
   try {
@@ -490,7 +505,7 @@ app.delete("/api/posts/:id", (req, res) => {
 
   const post = db.posts[idx];
   [post.file?.fileUrl, post.thumbnailUrl].forEach(u => {
-    const match = (u || "").match(/[?&]id=([^&]+)/);
+    const match = (u || "").match(/(?:[?&]id=|\/file\/d\/)([^&\/]+)/);
     if (match && match[1]) {
       fetch(GOOGLE_DRIVE_SCRIPT_URL, {
         method: "POST",
