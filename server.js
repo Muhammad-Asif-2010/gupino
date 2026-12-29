@@ -293,8 +293,10 @@ app.post("/api/upload", uploadMem.single("file"), async (req, res) => {
       fileType: req.file.mimetype
     });
   } catch (err) {
-    res.status(500).json({ error: "Direct Drive upload failed." });
+    console.error("Drive Upload Error:", err);
+    res.status(500).json({ error: err.message || "Direct Drive upload failed." });
   }
+
 });
 
 // 10 GB+ Direct Google Drive Resumable Video Upload
