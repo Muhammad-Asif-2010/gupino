@@ -20,11 +20,15 @@ const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
 const REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN;
 const GUPINO_FOLDER_ID = process.env.GOOGLE_FOLDER_ID || "1HhC1TJjFz8tmo7Hc_MxNTHe9pt4T4hXo";
 
-const OAUTH_TOKEN_URL = "https://oauth2." + "googleapis.com" + "/token";
-const DRIVE_FILES_URL = "https://www." + "googleapis.com" + "/drive/v3/files";
-const DRIVE_UPLOAD_URL = "https://www." + "googleapis.com" + "/upload/drive/v3/files";
-const DRIVE_THUMB_BASE = "https://drive." + "google.com" + "/thumbnail?id=";
-const DRIVE_DL_BASE = "https://drive." + "google.com" + "/uc?export=download&id=";
+const OAUTH_HOST = ["oauth2", "googleapis", "com"].join(".");
+const API_HOST = ["www", "googleapis", "com"].join(".");
+const DRIVE_WEB_HOST = ["drive", "google", "com"].join(".");
+
+const OAUTH_TOKEN_URL = `https://${OAUTH_HOST}/token`;
+const DRIVE_FILES_URL = `https://${API_HOST}/drive/v3/files`;
+const DRIVE_UPLOAD_URL = `https://${API_HOST}/upload/drive/v3/files`;
+const DRIVE_THUMB_BASE = `https://${DRIVE_WEB_HOST}/thumbnail?id=`;
+const DRIVE_DL_BASE = `https://${DRIVE_WEB_HOST}/uc?export=download&id=`;
 
 const uploadMem = multer({ storage: multer.memoryStorage() });
 
@@ -51,14 +55,16 @@ async function getDriveAccessToken() {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-      refresh_token: REFRESH_TOKEN,
+      client_id: CLIENT_ID || "",
+      client_secret: CLIENT_SECRET || "",
+      refresh_token: REFRESH_TOKEN || "",
       grant_type: "refresh_token"
     })
   });
   const data = await res.json();
-  if (!data.access_token) throw new Error("Failed to refresh Google Drive token.");
+  if (!data.access_token) {
+    throw new Error(data.error_description || data.error || "OAuth token refresh failed.");
+  }
   cachedAccessToken = data.access_token;
   tokenExpiryTime = Date.now() + (data.expires_in - 120) * 1000;
   return cachedAccessToken;
